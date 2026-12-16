@@ -17,6 +17,38 @@
   },
   {
     "ContainingType": "pract8_trpo.Controllers.Auth",
+    "Method": "Cancel",
+    "RelativePath": "api/v1/auth/logout",
+    "HttpMethod": "POST",
+    "IsController": true,
+    "Order": 0,
+    "Parameters": [
+      {
+        "Name": "request",
+        "Type": "pract8_trpo.Controllers.Auth\u002BRefreshRequest",
+        "IsRequired": true
+      }
+    ],
+    "ReturnTypes": []
+  },
+  {
+    "ContainingType": "pract8_trpo.Controllers.Auth",
+    "Method": "Refresh",
+    "RelativePath": "api/v1/auth/refresh",
+    "HttpMethod": "POST",
+    "IsController": true,
+    "Order": 0,
+    "Parameters": [
+      {
+        "Name": "request",
+        "Type": "pract8_trpo.Controllers.Auth\u002BRefreshRequest",
+        "IsRequired": true
+      }
+    ],
+    "ReturnTypes": []
+  },
+  {
+    "ContainingType": "pract8_trpo.Controllers.Auth",
     "Method": "Register",
     "RelativePath": "api/v1/auth/register",
     "HttpMethod": "POST",
@@ -33,7 +65,7 @@
   },
   {
     "ContainingType": "trpo8.Controllers.Tasks",
-    "Method": "GetOwn",
+    "Method": "Get",
     "RelativePath": "api/v1/tasks",
     "HttpMethod": "GET",
     "IsController": true,
@@ -50,7 +82,7 @@
     "Order": 0,
     "Parameters": [
       {
-        "Name": "req",
+        "Name": "request",
         "Type": "trpo8.Controllers.Tasks\u002BTaskCreateRequest",
         "IsRequired": true
       }
@@ -59,7 +91,7 @@
   },
   {
     "ContainingType": "trpo8.Controllers.Tasks",
-    "Method": "GetById",
+    "Method": "GetId",
     "RelativePath": "api/v1/tasks/{id}",
     "HttpMethod": "GET",
     "IsController": true,
@@ -87,7 +119,7 @@
         "IsRequired": true
       },
       {
-        "Name": "req",
+        "Name": "request",
         "Type": "trpo8.Controllers.Tasks\u002BTaskUpdateRequest",
         "IsRequired": true
       }
