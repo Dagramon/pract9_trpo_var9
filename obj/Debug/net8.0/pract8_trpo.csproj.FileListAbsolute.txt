@@ -588,4 +588,3 @@ C:\Users\Damir\source\repos\pract9_trpo_var9\obj\Debug\net8.0\refint\pract8_trpo
 C:\Users\Damir\source\repos\pract9_trpo_var9\obj\Debug\net8.0\pract8_trpo.pdb
 C:\Users\Damir\source\repos\pract9_trpo_var9\obj\Debug\net8.0\pract8_trpo.genruntimeconfig.cache
 C:\Users\Damir\source\repos\pract9_trpo_var9\obj\Debug\net8.0\ref\pract8_trpo.dll
-C:\Users\Damir\source\repos\pract9_trpo_var9\obj\Debug\net8.0\staticwebassets.upToDateCheck.txt

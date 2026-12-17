@@ -1,18 +1,19 @@
 using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.AspNetCore.Identity;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
+using pract8_trpo.Controllers;
 using pract8_trpo.Models;
 
-using System.Collections.Concurrent;
 using System.IdentityModel.Tokens.Jwt;
 using System.Text;
 
 using Task = System.Threading.Tasks.Task;
-using TaskModel = pract8_trpo.Models.Task;
 
 var builder = WebApplication.CreateBuilder(args);
+
+var key = builder.Configuration["Jwt:Key"] ?? throw new Exception("РќРµ РЅР°Р№РґРµРЅ СЃРµРєСЂРµС‚РЅС‹Р№ РєР»СЋС‡ JWT");
+if (Encoding.UTF8.GetByteCount(key) < 32) throw new Exception("РљР»СЋС‡ JWT СЃР»РёС€РєРѕРј РєРѕСЂРѕС‚РєРёР№");
+Auth.JwtKey = key;
 
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
@@ -25,7 +26,7 @@ builder.Services.AddSwaggerGen(options =>
         Scheme = "Bearer",
         BearerFormat = "JWT",
         In = ParameterLocation.Header,
-        Description = "Введите токен"
+        Description = "Р’РІРµРґРёС‚Рµ С‚РѕРєРµРЅ"
     });
 
     options.AddSecurityRequirement(new OpenApiSecurityRequirement
@@ -43,25 +44,13 @@ builder.Services.AddSwaggerGen(options =>
         }
     });
 });
-builder.Services.AddAuthorization();
-
-
-
-builder.Services.AddDbContext<KaramovDbContext>(options =>
-    options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection")));
-
-builder.Services.AddSingleton<List<User>>();
-builder.Services.AddSingleton<List<TaskModel>>();
-builder.Services.AddSingleton<ConcurrentDictionary<string, DateTime>>();
-builder.Services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
-
-var key = builder.Configuration["Jwt:Key"] ?? throw new Exception("Не задан секретный ключ JWT");
-if (Encoding.UTF8.GetByteCount(key) < 32) throw new Exception("Ключ JWT слишком короткий");
 
 builder.Services
     .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
+        options.MapInboundClaims = false;
+
         options.TokenValidationParameters = new TokenValidationParameters()
         {
             ValidateIssuer = true,
@@ -76,7 +65,10 @@ builder.Services
             IssuerSigningKey = new SymmetricSecurityKey(
                 Encoding.UTF8.GetBytes(key)
             ),
-            ClockSkew = TimeSpan.Zero
+            ClockSkew = TimeSpan.Zero,
+
+            NameClaimType = JwtRegisteredClaimNames.Sub,
+            RoleClaimType = "role"
         };
 
         options.Events = new JwtBearerEvents
@@ -88,20 +80,32 @@ builder.Services
 
                 if (string.IsNullOrEmpty(jti))
                 {
-                    context.Fail("В JWT отсутсвует jti");
+                    context.Fail("Р’ JWT РѕС‚СЃСѓС‚СЃС‚РІСѓРµС‚ jti");
                     return Task.CompletedTask;
                 }
 
-                var revokedTokens = context.HttpContext.RequestServices
-                    .GetRequiredService<ConcurrentDictionary<string, DateTime>>();
+                using var db = new KaramovDbContext();
 
-                if (revokedTokens.ContainsKey(jti))
-                    context.Fail("JWT отозван");
+                if (db.RevokedTokens.Any(r => r.Jti == jti))
+                {
+                    context.Fail("JWT РѕС‚РѕР·РІР°РЅ");
+                    return Task.CompletedTask;
+                }
+
+                var now = DateTime.UtcNow;
+                var expired = db.RevokedTokens
+                    .Where(r => r.ExpiresAt <= now)
+                    .ToList();
+
+                if (expired.Count > 0)
+                {
+                    db.RevokedTokens.RemoveRange(expired);
+                    db.SaveChanges();
+                }
 
                 return Task.CompletedTask;
             }
         };
-
     });
 
 builder.Services.AddAuthorization();

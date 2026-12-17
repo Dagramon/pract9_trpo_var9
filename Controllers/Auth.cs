@@ -1,10 +1,12 @@
 ﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 
 using pract8_trpo.Models;
 
+using System.Data;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Security.Cryptography;
@@ -16,36 +18,48 @@ namespace pract8_trpo.Controllers
     [Route("api/v1/auth")]
     public class Auth : ControllerBase
     {
-        private static readonly object _lockObject = new object();
-        private readonly List<User> _users;
-        private readonly List<RefreshToken> _refreshtokens;
-        private readonly KaramovDbContext _db;
-        private readonly IPasswordHasher<User> _hasher;
-        private readonly IConfiguration _configuration;
+        public static string JwtKey { get; set; } = string.Empty;
 
-        public Auth(
-            KaramovDbContext db,
-            IPasswordHasher<User> hasher,
-            IConfiguration configuration
-        )
+        private readonly IPasswordHasher<User> _hasher = new PasswordHasher<User>();
+
+        public record AuthRequest(string Login, string Password);
+        public record RefreshRequest(string refresh_token);
+
+        private static string? HashRefreshToken(string? rawToken)
         {
-            _db = db;
-            _hasher = hasher;
-            _configuration = configuration;
-            _refreshtokens = _db.RefreshTokens.ToList();
+            if (string.IsNullOrWhiteSpace(rawToken))
+                return null;
+
+            try
+            {
+                var tokenBytes = Convert.FromHexString(rawToken);
+                return Convert.ToHexString(SHA256.HashData(tokenBytes));
+            }
+            catch
+            {
+                return null;
+            }
         }
 
-        private string GenerateJwtToken(User user)
+        private static (string RawToken, string TokenHash) CreateRefreshToken()
+        {
+            var randomBytes = RandomNumberGenerator.GetBytes(32);
+            var rawToken = Convert.ToHexString(randomBytes);
+            var tokenHash = Convert.ToHexString(SHA256.HashData(randomBytes));
+            return (rawToken, tokenHash);
+        }
+
+        private static string GenerateJwtToken(User user)
         {
             var claims = new[]
             {
-                new Claim(ClaimTypes.Name, user.Login),
-                new Claim(ClaimTypes.Role, user.Role ?? "User"),
+                new Claim(JwtRegisteredClaimNames.Sub, user.Login),
+                new Claim("role", user.Role ?? "User"),
                 new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
             };
 
             var key = new SymmetricSecurityKey(
-                Encoding.UTF8.GetBytes(_configuration["Jwt:Key"]!));
+                Encoding.UTF8.GetBytes(JwtKey));
 
             var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
 
@@ -60,13 +74,30 @@ namespace pract8_trpo.Controllers
             return new JwtSecurityTokenHandler().WriteToken(token);
         }
 
-        public record AuthRequest(string Login, string Password);
-        public record RefreshRequest(string refresh_token);
+        private string? GetCurrentLogin()
+        {
+            return User.FindFirstValue(JwtRegisteredClaimNames.Sub)
+                ?? User.FindFirstValue(ClaimTypes.Name)
+                ?? User.Identity?.Name;
+        }
+
+        private DateTime GetJwtExpirationUtc()
+        {
+            var expClaim = User.Claims.FirstOrDefault(c =>
+                c.Type == JwtRegisteredClaimNames.Exp || c.Type.EndsWith("/expiration"));
+
+            if (expClaim != null && long.TryParse(expClaim.Value, out var seconds))
+                return DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime;
+
+            return DateTime.UtcNow.AddSeconds(60);
+        }
 
         [HttpPost("register")]
         public IActionResult Register(AuthRequest request)
         {
-            if (_db.Users.Any(u => u.Login == request.Login))
+            using var db = new KaramovDbContext();
+
+            if (db.Users.Any(u => u.Login == request.Login))
                 return Conflict("Логин уже существует");
 
             var user = new User
@@ -75,17 +106,10 @@ namespace pract8_trpo.Controllers
             };
 
             user.PasswordHash = _hasher.HashPassword(user, request.Password);
-            if (user.Login == "admin123")
-            {
-                user.Role = "Admin";
-            }
-            else
-            {
-                user.Role = "User";
-            }
+            user.Role = user.Login == "admin123" ? "Admin" : "User";
 
-            _db.Users.Add(user);
-            _db.SaveChanges();
+            db.Users.Add(user);
+            db.SaveChanges();
 
             return Ok("Пользователь зарегистрирован");
         }
@@ -93,7 +117,9 @@ namespace pract8_trpo.Controllers
         [HttpPost("login")]
         public IActionResult Login(AuthRequest request)
         {
-            var user = _db.Users.FirstOrDefault(u => u.Login == request.Login);
+            using var db = new KaramovDbContext();
+
+            var user = db.Users.FirstOrDefault(u => u.Login == request.Login);
             if (user == null)
                 return Unauthorized("Неверный логин или пароль");
 
@@ -103,44 +129,82 @@ namespace pract8_trpo.Controllers
             if (result == PasswordVerificationResult.Failed)
                 return Unauthorized("Неверный логин или пароль");
 
-            var token = GenerateJwtToken(user);
+            var accessToken = GenerateJwtToken(user);
+            var (refreshToken, refreshHash) = CreateRefreshToken();
 
-            var refr = GenerateAccessToken(user);
-
-            return Ok(new 
+            db.RefreshTokens.Add(new RefreshToken
             {
-                access_token = token,
-                refresh_token = refr 
+                UserId = user.Id,
+                TokenHash = refreshHash,
+                ExpiresAt = DateTime.UtcNow.AddDays(7)
+            });
+            db.SaveChanges();
+
+            return Ok(new
+            {
+                access_token = accessToken,
+                refresh_token = refreshToken
             });
         }
+
         [HttpPost("refresh")]
         public IActionResult Refresh(RefreshRequest request)
         {
+            var tokenHash = HashRefreshToken(request?.refresh_token);
+            if (tokenHash == null)
+                return Unauthorized("Неверный token");
+
+            using var db = new KaramovDbContext();
+
+            var refresh = db.RefreshTokens
+                .AsNoTracking()
+                .FirstOrDefault(r => r.TokenHash == tokenHash);
+
+            if (refresh == null || refresh.ExpiresAt <= DateTime.UtcNow)
+                return Unauthorized("Неверный token");
+
+            var user = db.Users.FirstOrDefault(u => u.Id == refresh.UserId);
+            if (user == null)
+                return Unauthorized("Неверный token");
+
+            using var transaction = db.Database.BeginTransaction(IsolationLevel.Serializable);
+
             try
             {
-                var tokenBytes = Convert.FromHexString(request.refresh_token);
-                var h = Convert.ToHexString(SHA256.HashData(tokenBytes));
-                lock (_lockObject)
+                var now = DateTime.UtcNow;
+
+                var deleted = db.RefreshTokens
+                    .Where(r => r.TokenHash == tokenHash && r.ExpiresAt > now)
+                    .ExecuteDelete();
+
+                if (deleted == 0)
                 {
-                    var refresh = _refreshtokens.FirstOrDefault(r => r.TokenHash == h);
-                    if (refresh == null)
-                        return Unauthorized("Неверный token");
-
-                    var token = GenerateJwtToken(refresh.User);
-                    var reft = GenerateAccessToken(refresh.User);
-
-                    _db.RefreshTokens.Remove(refresh);
-                    _db.SaveChanges();
-
-                    return Ok(new
-                    {
-                        access_token = token,
-                        refresh_token = reft
-                    });
+                    transaction.Rollback();
+                    return Unauthorized("Неверный token");
                 }
+
+                var accessToken = GenerateJwtToken(user);
+                var (newRefreshToken, newRefreshHash) = CreateRefreshToken();
+
+                db.RefreshTokens.Add(new RefreshToken
+                {
+                    UserId = user.Id,
+                    TokenHash = newRefreshHash,
+                    ExpiresAt = DateTime.UtcNow.AddDays(7)
+                });
+                db.SaveChanges();
+
+                transaction.Commit();
+
+                return Ok(new
+                {
+                    access_token = accessToken,
+                    refresh_token = newRefreshToken
+                });
             }
             catch
             {
+                transaction.Rollback();
                 return Unauthorized("Неверный token");
             }
         }
@@ -149,78 +213,65 @@ namespace pract8_trpo.Controllers
         [Authorize]
         public IActionResult Cancel(RefreshRequest request)
         {
-            foreach (var token in _db.RevokedTokens)
-            {
-                if (token.ExpiresAt < DateTime.UtcNow)
-                    _db.RevokedTokens.Remove(token);
-            }
-            foreach (var token in _db.RefreshTokens)
-            {
-                if (token.ExpiresAt < DateTime.UtcNow)
-                    _db.RefreshTokens.Remove(token);
-            }
-            _db.SaveChanges();
-            var keyBytes = Convert.FromHexString(request.refresh_token);
-            var tokenHash = Convert.ToHexString(SHA256.HashData(keyBytes));
-            var refresh = _refreshtokens.FirstOrDefault(t => t.TokenHash == tokenHash);
+            var currentLogin = GetCurrentLogin();
+            if (string.IsNullOrEmpty(currentLogin))
+                return Unauthorized("Пользователь не определен");
 
-            var user = User.Identity?.Name;
+            var jti = User.FindFirstValue(JwtRegisteredClaimNames.Jti);
+            if (string.IsNullOrEmpty(jti))
+                return Unauthorized("В JWT отсутствует jti");
 
-            string? userId = User.FindFirstValue(ClaimTypes.Name);
+            var tokenHash = HashRefreshToken(request?.refresh_token);
+            if (tokenHash == null)
+                return Unauthorized("Недействительный токен");
 
-            if (refresh == null)
-                return Unauthorized("Недействительный Токен");
+            var expiresAt = GetJwtExpirationUtc();
 
-            if (userId == null)
-                return Unauthorized("Пользователь - проблема");
+            using var db = new KaramovDbContext();
+            using var transaction = db.Database.BeginTransaction(IsolationLevel.Serializable);
 
-            if (refresh.User.Login != userId)
-            {
-                return Forbid();
-            }
-            _db.RefreshTokens.Remove(refresh);
-
-            string? jti = User.FindFirstValue(JwtRegisteredClaimNames.Jti);
-
-            DateTime d = DateTime.Now.AddSeconds(60);
             try
             {
-                d = Convert.ToDateTime(JwtRegisteredClaimNames.Exp);
+                var now = DateTime.UtcNow;
 
+                var expiredRevoked = db.RevokedTokens
+                    .Where(r => r.ExpiresAt <= now)
+                    .ToList();
+                if (expiredRevoked.Count > 0)
+                    db.RevokedTokens.RemoveRange(expiredRevoked);
+
+                var refresh = db.RefreshTokens
+                    .Include(r => r.User)
+                    .FirstOrDefault(r => r.TokenHash == tokenHash);
+
+                if (refresh == null || refresh.ExpiresAt <= now || refresh.User == null)
+                {
+                    transaction.Rollback();
+                    return Unauthorized("Недействительный токен");
+                }
+
+                if (!string.Equals(refresh.User.Login, currentLogin, StringComparison.Ordinal))
+                {
+                    transaction.Rollback();
+                    return Forbid();
+                }
+
+                db.RefreshTokens.Remove(refresh);
+                db.RevokedTokens.Add(new RevokedToken
+                {
+                    Jti = jti,
+                    ExpiresAt = expiresAt
+                });
+                db.SaveChanges();
+
+                transaction.Commit();
+                return NoContent();
             }
-            catch (Exception ex)
+            catch
             {
-                d = DateTime.Now.AddSeconds(60);
+                transaction.Rollback();
+                return Unauthorized("Недействительный токен");
             }
-
-            RevokedToken rr = new RevokedToken();
-
-            rr.Jti = jti;
-            rr.ExpiresAt = d;
-
-            _db.RevokedTokens.Add(rr);
-
-            _db.SaveChanges();
-
-            return Ok();
-        }
-
-        private string GenerateAccessToken(User user)
-        {
-            var randomBytes = RandomNumberGenerator.GetBytes(32);
-
-            var token_h = SHA256.Create().ComputeHash(randomBytes);
-
-            RefreshToken r = new();
-            r.Id = 0;
-            r.UserId = user.Id;
-            r.TokenHash = Convert.ToHexString(token_h);
-            r.ExpiresAt = DateTime.UtcNow.AddDays(7);
-
-            _db.RefreshTokens.Add(r);
-            _db.SaveChanges();
-
-            return Convert.ToHexString(randomBytes);
         }
     }
 }
